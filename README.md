@@ -16,6 +16,10 @@ The implementation demonstrates:
 - [Eye-dome lighting in a two-pass renderer inside an egui paint callback](src/edl.rs).
 - [Instanced rendering on wgpu with packed attributes](src/render.rs) and
   [screen-space point squares in WGSL](src/points.wgsl).
+- [Point picking pruned by the octree](src/pick.rs), and
+  [distance and area measurement](src/measure.rs) with Newell's method.
+- [Rust/WGSL struct layouts checked in tests](src/wgsl_check.rs) with naga,
+  without a GPU.
 
 <!-- Screenshot: add docs/screenshot.png here -->
 
@@ -39,6 +43,10 @@ Drag in the view to orbit and scroll over it to zoom. Drop files or use
 *Open…* to replace the scene. Use *Add tiles…* or hold Shift while dropping
 to append tiles. The current scene stays visible during loading, and *Cancel*
 requests a stop at the next batch or octree node boundary.
+
+Click a point to see its UTM coordinates, class, intensity and colour. The
+*Distance* tool measures a path through clicked points, and *Area* the
+polygon they outline. Backspace removes the last point and Esc clears.
 
 The side panel contains tile visibility, classification counts, colour modes
 and point size. Its performance controls set the point budget, minimum cell
@@ -346,6 +354,40 @@ paint:   full-screen triangle -> 8 neighbour depths -> shaded colour -> egui
 *Strength* scales the darkening and *Radius* sets the neighbour distance,
 which thickens the outlines.
 
+### [Point picking](src/pick.rs)
+
+A click picks among the points of the current level-of-detail selection, the
+ones on screen. Each is projected with the shader's view-projection matrix;
+of those within 6 points of the cursor, the one nearest the camera wins, as
+it is drawn on top.
+
+A node's points lie inside its cube, so a node whose projected cube, grown by
+the radius, misses the cursor is skipped with all its points. Only the few
+nodes under the cursor have their points projected. A test checks that this
+pruning finds the same hits as projecting every point.
+
+```text
+selected nodes -> projected cube near the cursor? -> project its points
+                         no: skip the node                 |
+                                                within radius, nearest w
+```
+
+Picking runs on the CPU, once per click. Rendering point ids into a texture
+and reading back the clicked pixel is the GPU alternative; it needs another
+target and an asynchronous readback.
+
+### [Measurement](src/measure.rs)
+
+Distances sum the segments between clicked points in `f64`, in 3D and
+horizontally, and report the height change. Areas use the polygon's vector
+area, half the sum of the cross products of consecutive vertices (Newell's
+method). Its length is the surface of a flat polygon at any tilt, such as a
+sloped roof, and its z component is the footprint on the ground.
+
+```text
+A = ½ Σ p(i) × p(i+1)      surface = |A|      horizontal = |A.z|
+```
+
 ### [Reports and frame timing](src/report.rs)
 
 Class rows use counts gathered during loading. Height and intensity colour
@@ -407,6 +449,11 @@ cargo test
 cargo clippy --all-targets
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items
 ```
+
+The tests compile both shaders with naga, wgpu's shader compiler, and compare
+each uniform struct's size and field offsets in WGSL with the Rust struct
+that fills it. A mismatch would otherwise make the shader read the wrong bytes
+without any error.
 
 [CI](.github/workflows/ci.yml) runs the format, Clippy, test and docs checks on
 every push to `main` and every pull request, with Clippy warnings treated as

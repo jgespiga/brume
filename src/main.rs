@@ -25,7 +25,8 @@
 //! Start at [`app::Brume`] for the application lifecycle. Follow [`scene::LoadPlan`]
 //! and [`loader::load`] for input, [`octree::Octree::build`] for sampling, and
 //! [`lod::select`] for per-frame detail. [`render::PointRenderer`] documents the
-//! GPU layout shared with the embedded `points.wgsl` shader.
+//! GPU layout shared with the embedded `points.wgsl` shader. [`pick::pick`] finds
+//! the clicked point and [`measure`] measures between picked points.
 
 use std::path::PathBuf;
 
@@ -40,12 +41,16 @@ mod cloud;
 mod edl;
 mod loader;
 mod lod;
+mod measure;
 mod octree;
 mod perf;
+mod pick;
 mod render;
 mod report;
 mod scene;
 mod vnt;
+#[cfg(test)]
+mod wgsl_check;
 
 /// Command-line arguments: `brume [--no-vsync] [tile.laz...]`, flag in any position.
 struct Args {

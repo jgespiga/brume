@@ -840,7 +840,99 @@ impl PointsCallback {
 
 #[cfg(test)]
 mod tests {
+    use std::mem::offset_of;
+
     use super::*;
+    use crate::wgsl_check::{compile, offsets, struct_layout};
+
+    #[test]
+    fn the_shader_compiles() {
+        compile(include_str!("points.wgsl"));
+    }
+
+    #[test]
+    fn the_camera_uniform_matches_the_shader_layout() {
+        let module = compile(include_str!("points.wgsl"));
+        let (size, members) = struct_layout(&module, "Camera");
+
+        assert_eq!(size as usize, std::mem::size_of::<CameraUniform>());
+        let names = [
+            "view_proj",
+            "viewport",
+            "point_size",
+            "color_mode",
+            "height_range",
+            "intensity_range",
+            "size_mode",
+            "size_scale",
+            "min_size_px",
+            "max_size_px",
+            "projection_factor",
+            "spacing_factor",
+            "round_points",
+        ];
+        let rust = [
+            offset_of!(CameraUniform, view_proj),
+            offset_of!(CameraUniform, viewport),
+            offset_of!(CameraUniform, point_size),
+            offset_of!(CameraUniform, color_mode),
+            offset_of!(CameraUniform, height_range),
+            offset_of!(CameraUniform, intensity_range),
+            offset_of!(CameraUniform, size_mode),
+            offset_of!(CameraUniform, size_scale),
+            offset_of!(CameraUniform, min_size_px),
+            offset_of!(CameraUniform, max_size_px),
+            offset_of!(CameraUniform, projection_factor),
+            offset_of!(CameraUniform, spacing_factor),
+            offset_of!(CameraUniform, round_points),
+        ]
+        .map(|offset| offset as u32);
+        assert_eq!(offsets(&members, &names), rust);
+    }
+
+    #[test]
+    fn tile_params_and_visible_nodes_match_the_shader_layout() {
+        let module = compile(include_str!("points.wgsl"));
+
+        // WGSL rounds TileParams up to 32 bytes on its own; the Rust struct pads.
+        let (size, members) = struct_layout(&module, "TileParams");
+        assert_eq!(size as usize, std::mem::size_of::<TileParams>());
+        let names = ["root_min", "root_size", "vnt_offset"];
+        let rust = [
+            offset_of!(TileParams, root_min),
+            offset_of!(TileParams, root_size),
+            offset_of!(TileParams, vnt_offset),
+        ]
+        .map(|offset| offset as u32);
+        assert_eq!(offsets(&members, &names), rust);
+
+        let (size, _) = struct_layout(&module, "VisibleNode");
+        assert_eq!(size as usize, std::mem::size_of::<VisibleNode>());
+    }
+
+    #[test]
+    fn the_palettes_match_the_shader_layout() {
+        let module = compile(include_str!("points.wgsl"));
+        let (size, members) = struct_layout(&module, "Palettes");
+
+        // 256 class colours, then the depth colours, one vec4 each.
+        let vec4 = std::mem::size_of::<[f32; 4]>();
+        assert_eq!(size as usize, (256 + DEPTH_PALETTE_LEN) * vec4);
+        assert_eq!(offsets(&members, &["depths"]), [256 * vec4 as u32]);
+    }
+
+    /// Colour modes are numbers in the shader's switch: these must not move.
+    #[test]
+    fn colour_and_size_modes_keep_their_shader_values() {
+        assert_eq!(ColorMode::Rgb as u32, 0);
+        assert_eq!(ColorMode::Height as u32, 1);
+        assert_eq!(ColorMode::Classification as u32, 2);
+        assert_eq!(ColorMode::Intensity as u32, 3);
+        assert_eq!(ColorMode::OctreeDepth as u32, 4);
+        assert_eq!(ColorMode::LodLevel as u32, 5);
+        assert_eq!(PointSizeMode::Fixed as u32, 0);
+        assert_eq!(PointSizeMode::Adaptive as u32, 1);
+    }
 
     #[test]
     fn attributes_pack_class_depth_and_intensity() {

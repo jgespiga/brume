@@ -87,6 +87,26 @@ struct EdlUniform {
 
 const _: () = assert!(std::mem::size_of::<EdlUniform>() == 48);
 
+impl EdlUniform {
+    /// The uniform for a view at `view`, painting `background` where no point is.
+    fn new(view: PixelRect, background: [f32; 4], settings: EdlSettings) -> Self {
+        Self {
+            origin_px: view.origin.map(|value| value as f32),
+            radius_px: settings.radius_px,
+            strength: settings.strength,
+            background,
+            enabled: u32::from(settings.enabled),
+            _pad: [0; 3],
+        }
+    }
+}
+
+/// The size of the offscreen targets for a view of `size` pixels: at least one
+/// pixel on each axis, as wgpu rejects empty textures.
+fn target_size(size: [u32; 2]) -> [u32; 2] {
+    size.map(|value| value.max(1))
+}
+
 /// The textures the points pass renders into, all the size of the view
 /// rectangle in physical pixels, and the bind group the composite reads them with.
 pub(crate) struct Offscreen {
@@ -200,7 +220,7 @@ impl EdlPass {
     /// Makes sure the targets are `size` pixels, recreating them (and the bind
     /// group that reads them) on the first frame and when the view is resized.
     pub fn resize(&mut self, device: &wgpu::Device, size: [u32; 2]) {
-        let size = [size[0].max(1), size[1].max(1)];
+        let size = target_size(size);
         if self
             .offscreen
             .as_ref()
@@ -274,14 +294,7 @@ impl EdlPass {
         background: [f32; 4],
         settings: EdlSettings,
     ) {
-        let uniform = EdlUniform {
-            origin_px: view.origin.map(|value| value as f32),
-            radius_px: settings.radius_px,
-            strength: settings.strength,
-            background,
-            enabled: u32::from(settings.enabled),
-            _pad: [0; 3],
-        };
+        let uniform = EdlUniform::new(view, background, settings);
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
     }
 
@@ -294,5 +307,80 @@ impl EdlPass {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &offscreen.bind_group, &[]);
         pass.draw(0..3, 0..1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::mem::offset_of;
+
+    use super::*;
+    use crate::wgsl_check::{compile, offsets, struct_layout};
+
+    #[test]
+    fn the_shader_compiles() {
+        compile(include_str!("edl.wgsl"));
+    }
+
+    #[test]
+    fn the_uniform_matches_the_shader_layout() {
+        let module = compile(include_str!("edl.wgsl"));
+        let (size, members) = struct_layout(&module, "Edl");
+
+        assert_eq!(size as usize, std::mem::size_of::<EdlUniform>());
+        let names = [
+            "origin_px",
+            "radius_px",
+            "strength",
+            "background",
+            "enabled",
+        ];
+        let rust = [
+            offset_of!(EdlUniform, origin_px),
+            offset_of!(EdlUniform, radius_px),
+            offset_of!(EdlUniform, strength),
+            offset_of!(EdlUniform, background),
+            offset_of!(EdlUniform, enabled),
+        ]
+        .map(|offset| offset as u32);
+        assert_eq!(offsets(&members, &names), rust);
+    }
+
+    #[test]
+    fn the_uniform_carries_the_view_and_settings() {
+        let view = PixelRect {
+            origin: [120, -4],
+            size: [640, 480],
+        };
+        let settings = EdlSettings {
+            enabled: true,
+            strength: 1.5,
+            radius_px: 2.0,
+        };
+
+        let uniform = EdlUniform::new(view, [0.1, 0.2, 0.3, 1.0], settings);
+
+        assert_eq!(uniform.origin_px, [120.0, -4.0]);
+        assert_eq!(uniform.radius_px, 2.0);
+        assert_eq!(uniform.strength, 1.5);
+        assert_eq!(uniform.background, [0.1, 0.2, 0.3, 1.0]);
+        assert_eq!(uniform.enabled, 1);
+
+        let off = EdlUniform::new(
+            view,
+            [0.0; 4],
+            EdlSettings {
+                enabled: false,
+                ..settings
+            },
+        );
+        assert_eq!(off.enabled, 0);
+    }
+
+    #[test]
+    fn targets_are_never_empty() {
+        assert_eq!(target_size([0, 0]), [1, 1]);
+        assert_eq!(target_size([0, 300]), [1, 300]);
+        assert_eq!(target_size([800, 600]), [800, 600]);
     }
 }

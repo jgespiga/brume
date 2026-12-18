@@ -487,6 +487,7 @@ dependencies = [
  "egui",
  "glam",
  "las",
+ "naga",
  "rfd",
 ]
 

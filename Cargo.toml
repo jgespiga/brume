@@ -14,3 +14,8 @@ rfd = "0.18.0"
 
 [profile.dev.package."*"]
 opt-level = 2
+
+[dev-dependencies]
+# wgpu's shader compiler, already in the tree: tests parse and validate the WGSL
+# and compare its struct layouts with the Rust ones, without a GPU.
+naga = { version = "30.0.1", features = ["wgsl-in"] }

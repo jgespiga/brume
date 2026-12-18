@@ -44,10 +44,14 @@ use crate::{
     edl::EdlSettings,
     loader::{LoadControl, is_lidar_file},
     lod::{LodParams, Selection, draw_ranges, frustum_corners},
+    measure::{
+        Tool, centroid, format_area, format_length, path_stats, polygon_stats, segment_lengths,
+    },
     octree::{Node, Octree, OctreeParams, OctreeStats},
     perf::FrameTimes,
+    pick::{Hit, PICK_RADIUS, ScreenView, TilePoints, pick},
     render::{ColorMode, PixelRect, PointRenderer, PointSizeMode, PointSizing, PointsCallback},
-    report::depth_color,
+    report::{class_name, depth_color},
     scene::{LoadPlan, LoadedScene, load_scene},
     vnt::{self, VisibleNode},
 };
@@ -74,6 +78,9 @@ const CUBE_EDGES: [(usize, usize); 12] = [
     (2, 6),
     (3, 7),
 ];
+
+/// Lines and markers of the measurement overlay.
+const MEASURE_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 200, 40);
 
 /// How often the window redraws during a load to update the progress bar and elapsed time.
 const LOADING_REFRESH: Duration = Duration::from_millis(50);
@@ -105,6 +112,10 @@ struct Scene {
     visible: Vec<bool>,
     /// The selection kept while "Freeze LOD" is on.
     frozen: Option<FrozenLod>,
+    /// The last point clicked in the view, if any.
+    picked: Option<Hit>,
+    /// Scene-relative positions clicked with the Distance or Area tool, in order.
+    measurement: Vec<Vec3>,
 }
 
 /// A level-of-detail selection kept while the camera moves, with the camera it was
@@ -168,6 +179,8 @@ struct ViewSettings {
     edl: EdlSettings,
     /// Attribute-to-colour mapping chosen by the user.
     color_mode: ColorMode,
+    /// What a click in the view does.
+    tool: Tool,
     /// Recent intervals between UI calls during continuous repaint.
     frame_times: FrameTimes,
     /// Requests another frame even when no input changes the view.
@@ -539,7 +552,43 @@ impl Scene {
             camera,
             visible,
             frozen: None,
+            picked: None,
+            measurement: Vec::new(),
         }
+    }
+
+    /// Picks the drawn point under `cursor` among the `selected` nodes, the ones
+    /// on screen. Every tool shows the picked point; Distance and Area also add
+    /// it to the measurement. A click on empty space changes nothing.
+    fn click(
+        &mut self,
+        tool: Tool,
+        selected: &[Vec<u32>],
+        view: &ScreenView,
+        cursor: Vec2,
+    ) -> Option<Hit> {
+        let tiles: Vec<TilePoints<'_>> = self
+            .data
+            .tiles
+            .iter()
+            .map(|tile| TilePoints {
+                octree: &tile.octree,
+                positions: &tile.points.positions,
+            })
+            .collect();
+        let hit = pick(&tiles, selected, view, cursor, PICK_RADIUS)?;
+
+        self.picked = Some(hit);
+        if tool != Tool::Inspect {
+            self.measurement.push(hit.position);
+        }
+        Some(hit)
+    }
+
+    /// Clears the measurement and the picked point.
+    fn clear_tools(&mut self) {
+        self.measurement.clear();
+        self.picked = None;
     }
 
     /// Uses cached prefix-vector lengths to bound the "Max octree depth" slider.
@@ -732,7 +781,10 @@ impl Scene {
     /// Returns the panel rectangle for the file-drop overlay.
     fn view_ui(&mut self, ui: &mut egui::Ui, view: &mut ViewSettings) -> egui::Rect {
         let panel = egui::CentralPanel::default().show(ui, |ui| {
-            let (rect, response) = ui.allocate_exact_size(ui.available_size(), egui::Sense::drag());
+            // Click and drag: egui tells a click (press and release without
+            // moving) apart from a drag, so picking doesn't fight orbiting.
+            let (rect, response) =
+                ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
 
             if response.dragged() {
                 let delta = response.drag_delta();
@@ -742,6 +794,7 @@ impl Scene {
                 let scroll = ui.input(|input| input.smooth_scroll_delta.y);
                 self.camera.zoom(scroll);
             }
+            self.tool_keys(ui.ctx());
 
             if rect.width() > 0.0 && rect.height() > 0.0 {
                 let view_proj = self.camera.view_proj(rect.width() / rect.height());
@@ -783,6 +836,22 @@ impl Scene {
                     },
                 ));
 
+                let screen = ScreenView {
+                    view_proj,
+                    rect_min: Vec2::new(rect.min.x, rect.min.y),
+                    rect_size: Vec2::new(rect.width(), rect.height()),
+                };
+                if response.clicked()
+                    && let Some(cursor) = response.interact_pointer_pos()
+                {
+                    self.click(
+                        view.tool,
+                        &selection.per_tile,
+                        &screen,
+                        Vec2::new(cursor.x, cursor.y),
+                    );
+                }
+
                 // Painted after the callback, so the boxes are on top of the points.
                 if view.show_nodes {
                     let painter = ui.painter();
@@ -793,10 +862,173 @@ impl Scene {
                         wireframe_ui(painter, view_proj, rect, corners, stroke);
                     }
                 }
+                self.tools_overlay_ui(ui.painter(), &screen, view.tool);
             }
         });
 
         panel.response.rect
+    }
+
+    /// Escape clears the measurement and picked point; Backspace removes the
+    /// last measured point. Ignored while a text field has the keyboard.
+    fn tool_keys(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let (escape, backspace) = ctx.input(|input| {
+            (
+                input.key_pressed(egui::Key::Escape),
+                input.key_pressed(egui::Key::Backspace),
+            )
+        });
+        if escape {
+            self.clear_tools();
+        }
+        if backspace {
+            self.measurement.pop();
+        }
+    }
+
+    /// Draws the measurement (Distance and Area tools) and the picked point over
+    /// the view: lines, markers and length or area labels.
+    fn tools_overlay_ui(&self, painter: &egui::Painter, view: &ScreenView, tool: Tool) {
+        let to_screen = |point: Vec3| {
+            project_to_screen(view.view_proj, point, view.rect_min, view.rect_size)
+                .map(|screen| egui::pos2(screen.x, screen.y))
+        };
+        let line = egui::Stroke::new(2.0, MEASURE_COLOR);
+
+        if tool != Tool::Inspect {
+            let points = &self.measurement;
+            let screen: Vec<Option<egui::Pos2>> = points.iter().map(|&p| to_screen(p)).collect();
+
+            for (pair, length) in screen.windows(2).zip(segment_lengths(points)) {
+                if let [Some(start), Some(end)] = *pair {
+                    painter.line_segment([start, end], line);
+                    if tool == Tool::Distance {
+                        overlay_label(painter, start.lerp(end, 0.5), &format_length(length));
+                    }
+                }
+            }
+            if tool == Tool::Area && points.len() >= 3 {
+                // The closing edge is dashed: it is implied, not clicked.
+                if let (Some(Some(last)), Some(Some(first))) = (screen.last(), screen.first()) {
+                    painter.extend(egui::Shape::dashed_line(&[*last, *first], line, 6.0, 4.0));
+                }
+                let label = polygon_stats(points).map(|stats| format_area(stats.horizontal));
+                let at = centroid(points).and_then(to_screen);
+                if let (Some(label), Some(at)) = (label, at) {
+                    overlay_label(painter, at, &label);
+                }
+            }
+            for position in screen.iter().flatten() {
+                painter.circle(
+                    *position,
+                    4.0,
+                    MEASURE_COLOR,
+                    egui::Stroke::new(1.5, egui::Color32::BLACK),
+                );
+            }
+        }
+
+        if let Some(at) = self.picked.and_then(|hit| to_screen(hit.position)) {
+            painter.circle_stroke(at, 6.0, egui::Stroke::new(3.0, egui::Color32::BLACK));
+            painter.circle_stroke(at, 6.0, egui::Stroke::new(1.5, egui::Color32::WHITE));
+        }
+    }
+
+    /// The tool choice, the picked point's attributes and the measurement's
+    /// lengths or areas, with buttons to undo and clear.
+    fn tools_ui(&mut self, ui: &mut egui::Ui, tool: &mut Tool) {
+        ui.label("Tools");
+        ui.horizontal(|ui| {
+            ui.radio_value(tool, Tool::Inspect, "Inspect");
+            ui.radio_value(tool, Tool::Distance, "Distance");
+            ui.radio_value(tool, Tool::Area, "Area");
+        });
+        ui.weak(match tool {
+            Tool::Inspect => "Click a point to see its attributes.",
+            Tool::Distance => "Click points along a path.",
+            Tool::Area => "Click the corners of an area.",
+        });
+
+        if let Some(hit) = self.picked {
+            self.picked_ui(ui, hit);
+        }
+
+        let points = &self.measurement;
+        match tool {
+            Tool::Inspect => {}
+            Tool::Distance if points.len() >= 2 => {
+                let stats = path_stats(points);
+                egui::Grid::new("distance").show(ui, |ui| {
+                    stat_row(ui, "Length", format_length(stats.length));
+                    stat_row(ui, "Horizontal", format_length(stats.horizontal));
+                    stat_row(ui, "Height change", format_length(stats.rise));
+                    stat_row(ui, "Points", points.len().to_string());
+                });
+            }
+            Tool::Area => match polygon_stats(points) {
+                Some(stats) => {
+                    egui::Grid::new("area").show(ui, |ui| {
+                        stat_row(ui, "Horizontal area", format_area(stats.horizontal));
+                        stat_row(ui, "Surface area", format_area(stats.surface));
+                        stat_row(ui, "Perimeter", format_length(stats.perimeter));
+                        stat_row(ui, "Points", points.len().to_string());
+                    });
+                }
+                None => {
+                    ui.weak(format!("{} of 3 points", points.len()));
+                }
+            },
+            Tool::Distance => {
+                ui.weak(format!("{} of 2 points", points.len()));
+            }
+        }
+
+        ui.horizontal(|ui| {
+            let measuring = *tool != Tool::Inspect;
+            if ui
+                .add_enabled(
+                    measuring && !self.measurement.is_empty(),
+                    egui::Button::new("Undo point"),
+                )
+                .clicked()
+            {
+                self.measurement.pop();
+            }
+            if ui.button("Clear").clicked() {
+                self.clear_tools();
+            }
+        });
+        ui.weak("Esc clears · Backspace removes the last point");
+    }
+
+    /// The picked point: tile, UTM coordinates, class, intensity and colour.
+    fn picked_ui(&self, ui: &mut egui::Ui, hit: Hit) {
+        let Some(tile) = self.data.tiles.get(hit.tile) else {
+            return;
+        };
+        let index = hit.index as usize;
+        let global = self.data.origin + hit.position.as_dvec3();
+
+        egui::Grid::new("picked").show(ui, |ui| {
+            if self.data.tiles.len() > 1 {
+                stat_row(ui, "Tile", file_name(&tile.path));
+            }
+            stat_row(ui, "Easting", format!("{:.2} m", global.x));
+            stat_row(ui, "Northing", format!("{:.2} m", global.y));
+            stat_row(ui, "Height", format!("{:.2} m", global.z));
+            if let Some(&class) = tile.points.classes.get(index) {
+                stat_row(ui, "Class", format!("{class} {}", class_name(class)));
+            }
+            if let Some(intensity) = tile.points.intensity.get(index) {
+                stat_row(ui, "Intensity", intensity.to_string());
+            }
+            if let Some([r, g, b, _]) = tile.points.colors.get(index) {
+                stat_row(ui, "Colour", format!("rgb({r}, {g}, {b})"));
+            }
+        });
     }
 
     /// Draws the wireframe cube of every node in `selection`, coloured by depth,
@@ -831,6 +1063,29 @@ impl Scene {
 
         (nodes.len().min(MAX_NODE_BOXES), capped)
     }
+}
+
+/// One "name: value" row of a two-column grid.
+fn stat_row(ui: &mut egui::Ui, name: &str, value: String) {
+    ui.weak(name);
+    ui.label(value);
+    ui.end_row();
+}
+
+/// Text on a dark rounded box centred at `at`, readable over any points.
+fn overlay_label(painter: &egui::Painter, at: egui::Pos2, text: &str) {
+    let galley = painter.layout_no_wrap(
+        text.to_owned(),
+        egui::FontId::proportional(13.0),
+        egui::Color32::WHITE,
+    );
+    let rect = egui::Rect::from_center_size(at, galley.size()).expand(3.0);
+    painter.rect_filled(rect, 3.0, egui::Color32::from_black_alpha(180));
+    painter.galley(
+        rect.min + egui::vec2(3.0, 3.0),
+        galley,
+        egui::Color32::WHITE,
+    );
 }
 
 /// One row per octree depth from 0 to `deepest`: a square in the depth's colour
@@ -909,6 +1164,7 @@ impl ViewSettings {
                 radius_px: 1.5,
             },
             color_mode: ColorMode::Rgb,
+            tool: Tool::Inspect,
             frame_times: FrameTimes::new(FRAME_WINDOW),
             continuous_repaint: false,
             skip_next_frame: false,
@@ -1340,6 +1596,10 @@ impl eframe::App for Brume {
 
                             ui.separator();
 
+                            scene.tools_ui(ui, &mut self.view.tool);
+
+                            ui.separator();
+
                             self.view.controls_ui(ui, scene.deepest());
 
                             ui.separator();
@@ -1373,5 +1633,269 @@ impl eframe::App for Brume {
             }
             None => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use glam::DVec3;
+
+    use super::*;
+    use crate::cloud::{Bounds, PointChunk, Stats, Tile};
+    use crate::octree::permute;
+
+    /// A tile at `path` with points on a 10 m grid in a 100 × 100 m square at
+    /// height 0, plus one point 20 m up at (5, 5), and its octree, as the loader
+    /// stores them: columns reordered into octree order.
+    fn tile(path: &str) -> Arc<Tile> {
+        let mut positions: Vec<[f32; 3]> = (0..100)
+            .map(|i| {
+                [
+                    (i % 10) as f32 * 10.0 - 45.0,
+                    (i / 10) as f32 * 10.0 - 45.0,
+                    0.0,
+                ]
+            })
+            .collect();
+        positions.push([5.0, 5.0, 20.0]);
+        let count = positions.len();
+
+        let params = OctreeParams {
+            grid: 4,
+            max_leaf_points: 8,
+            max_depth: 8,
+        };
+        let (octree, order) = Octree::build(&positions, &params, || false).expect("not cancelled");
+        let points = PointChunk {
+            positions: permute(&positions, &order),
+            classes: permute(
+                &(0..count).map(|i| (i % 7) as u8).collect::<Vec<_>>(),
+                &order,
+            ),
+            colors: vec![[10, 20, 30, 255]; count],
+            intensity: permute(&(0..count as u16).collect::<Vec<_>>(), &order),
+        };
+        let mut stats = Stats::empty();
+        stats.points = count as u64;
+        stats.local_min = Vec3::new(-45.0, -45.0, 0.0);
+        stats.local_max = Vec3::new(45.0, 45.0, 20.0);
+
+        Arc::new(Tile {
+            path: PathBuf::from(path),
+            points,
+            stats,
+            points_up_to_depth: octree.points_up_to_depth(),
+            octree,
+            octree_time: Duration::ZERO,
+        })
+    }
+
+    fn scene(tiles: Vec<Arc<Tile>>) -> Scene {
+        let mut stats = Stats::empty();
+        for tile in &tiles {
+            stats.merge(&tile.stats);
+        }
+        let origin = DVec3::new(419_000.0, 4_463_000.0, 600.0);
+        Scene::new(LoadedScene {
+            origin,
+            bounds: Bounds {
+                min: origin,
+                max: origin,
+            },
+            tiles,
+            stats,
+            class_rows: Vec::new(),
+            average_color: None,
+            height_range: [0.0, 20.0],
+            intensity_range: [0.0, 100.0],
+        })
+    }
+
+    /// The scene's view in an 800 × 600 rectangle, with every node selected.
+    fn view(scene: &Scene) -> (ScreenView, Vec<Vec<u32>>) {
+        let view = ScreenView {
+            view_proj: scene.camera.view_proj(800.0 / 600.0),
+            rect_min: Vec2::ZERO,
+            rect_size: Vec2::new(800.0, 600.0),
+        };
+        let selected = scene
+            .data
+            .tiles
+            .iter()
+            .map(|tile| (0..tile.octree.nodes.len() as u32).collect())
+            .collect();
+        (view, selected)
+    }
+
+    /// The screen position of the scene point at `position`.
+    fn screen_of(view: &ScreenView, position: Vec3) -> Vec2 {
+        view.project(position).expect("in view").0
+    }
+
+    #[test]
+    fn inspecting_picks_without_measuring() {
+        let mut scene = scene(vec![tile("a.laz")]);
+        let (view, selected) = view(&scene);
+        let top = Vec3::new(5.0, 5.0, 20.0);
+
+        let hit = scene.click(Tool::Inspect, &selected, &view, screen_of(&view, top));
+
+        assert_eq!(hit.map(|hit| hit.position), Some(top));
+        assert_eq!(scene.picked, hit);
+        assert!(scene.measurement.is_empty());
+    }
+
+    #[test]
+    fn measuring_tools_collect_the_clicked_points() {
+        let mut scene = scene(vec![tile("a.laz")]);
+        let (view, selected) = view(&scene);
+        let corners = [Vec3::new(-45.0, -45.0, 0.0), Vec3::new(45.0, -45.0, 0.0)];
+
+        for corner in corners {
+            scene.click(Tool::Distance, &selected, &view, screen_of(&view, corner));
+        }
+
+        assert_eq!(scene.measurement, corners);
+        assert_eq!(path_stats(&scene.measurement).length, 90.0);
+    }
+
+    #[test]
+    fn clicking_on_empty_space_changes_nothing() {
+        let mut scene = scene(vec![tile("a.laz")]);
+        let (view, selected) = view(&scene);
+        let point = Vec3::new(-45.0, -45.0, 0.0);
+        scene.click(Tool::Area, &selected, &view, screen_of(&view, point));
+
+        // Halfway between grid points, more than the pick radius from any.
+        let gap = screen_of(&view, Vec3::new(-40.0, -40.0, 0.0));
+        let hit = scene.click(Tool::Area, &selected, &view, gap);
+
+        assert_eq!(hit, None);
+        assert_eq!(scene.measurement, [point]);
+        assert_eq!(scene.picked.map(|hit| hit.position), Some(point));
+    }
+
+    #[test]
+    fn hidden_tiles_cannot_be_picked() {
+        let mut scene = scene(vec![tile("a.laz")]);
+        let (view, _) = view(&scene);
+        // A hidden tile has no selected nodes.
+        let selected = vec![Vec::new()];
+        let top = Vec3::new(5.0, 5.0, 20.0);
+
+        assert_eq!(
+            scene.click(Tool::Inspect, &selected, &view, screen_of(&view, top)),
+            None
+        );
+    }
+
+    /// Runs one egui frame in which `key` is pressed, calling
+    /// [`Scene::tool_keys`].
+    fn press(scene: &mut Scene, key: egui::Key) {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| scene.tool_keys(ui.ctx()))
+            .drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn backspace_removes_the_last_point_and_escape_clears() {
+        let mut scene = scene(vec![tile("a.laz")]);
+        let (view, selected) = view(&scene);
+        for x in [-45.0, -35.0, -25.0] {
+            let point = Vec3::new(x, -45.0, 0.0);
+            scene.click(Tool::Distance, &selected, &view, screen_of(&view, point));
+        }
+
+        press(&mut scene, egui::Key::Backspace);
+        assert_eq!(scene.measurement.len(), 2);
+        assert!(scene.picked.is_some());
+
+        press(&mut scene, egui::Key::Escape);
+        assert!(scene.measurement.is_empty());
+        assert_eq!(scene.picked, None);
+    }
+
+    #[test]
+    fn frozen_lod_keeps_its_selection_while_the_camera_moves() {
+        let mut scene = scene(vec![tile("a.laz")]);
+        let mut view = ViewSettings::new(String::new());
+        view.freeze_lod = true;
+        let near = scene.camera.view_proj(1.0);
+
+        let frozen = scene.frame_selection(near, 600.0, &mut view);
+        assert!(view.lod_stats.select_time.is_some());
+
+        // Looking away from the scene would select nothing, but the selection
+        // made before stays, and costs no selection time.
+        scene.camera.yaw += std::f32::consts::PI;
+        scene.camera.target += Vec3::new(0.0, 0.0, 5_000.0);
+        let away = scene.camera.view_proj(1.0);
+        let kept = scene.frame_selection(away, 600.0, &mut view);
+        assert_eq!(kept.per_tile, frozen.per_tile);
+        assert!(view.lod_stats.select_time.is_none());
+
+        view.freeze_lod = false;
+        let fresh = scene.frame_selection(away, 600.0, &mut view);
+        assert!(scene.frozen.is_none());
+        assert_eq!(fresh.points, 0);
+    }
+
+    #[test]
+    fn deepest_is_the_deepest_level_of_any_tile() {
+        let scene = scene(vec![tile("a.laz"), tile("b.laz")]);
+        let expected = scene.data.tiles[0].octree.stats().max_depth;
+
+        assert_eq!(scene.deepest(), expected);
+        assert!(scene.deepest() > 0);
+    }
+
+    #[test]
+    fn a_new_scene_starts_without_measurements_and_all_tiles_visible() {
+        let scene = scene(vec![tile("a.laz"), tile("b.laz")]);
+
+        assert_eq!(scene.visible, [true, true]);
+        assert!(scene.picked.is_none() && scene.measurement.is_empty());
+        assert!(scene.frozen.is_none());
+    }
+
+    #[test]
+    fn scenes_are_named_by_their_file_or_tile_count() {
+        let one = scene(vec![tile("data/PNOA_tile.laz")]);
+        let two = scene(vec![tile("a.laz"), tile("b.laz")]);
+
+        assert_eq!(scene_name(&one.data), "PNOA_tile.laz");
+        assert_eq!(scene_name(&two.data), "2 tiles");
+    }
+
+    #[test]
+    fn file_names_drop_directories() {
+        let paths = [PathBuf::from("/data/a.laz"), PathBuf::from("b.LAS")];
+
+        assert_eq!(file_names(&paths), "a.laz, b.LAS");
+        assert_eq!(file_name(Path::new("/")), "/");
+    }
+
+    #[test]
+    fn progress_fraction_handles_an_empty_load() {
+        assert_eq!(fraction(0, 0), 0.0);
+        assert_eq!(fraction(25, 100), 0.25);
+        assert_eq!(fraction(100, 100), 1.0);
+    }
+
+    #[test]
+    fn missing_values_show_a_dash() {
+        assert_eq!(format_or_dash(None, 2, " ms"), "–");
+        assert_eq!(format_or_dash(Some(16.666), 2, " ms"), "16.67 ms");
+        assert_eq!(format_or_dash(Some(59.6), 0, ""), "60");
     }
 }
